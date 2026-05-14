@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {DecentralizedStableCoin} from "./DecentralizedStableCoin.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {AggregatorV3Interface, OracleLib} from "./Libraries/OracleLib.sol";
+
+contract DSCEngine is ReentrancyGuard {
+    error DSCEngine__MustMoreThanZero();
+    error DSCEngine__TokenNotAllowed(address token);
+    error DSCEngine__TokenAddressesAndPriceFeedAddressesAmountsDontMatch();
+    error DSCEngine__AddressCantBeZero();
+    error DSCEngine__TransferFailed();
+    error DSCEngine__BreakHealthFactor(uint256 userHealthFactor);
+    error DSCEngine__MintFailed();
+    error DSCEngine__HealthFactorIsOk();
+    error DSCEngine__HealthFactorIsNotImproved();
+
+    using OracleLib for AggregatorV3Interface;
+
+    uint256 private constant ADDITIONAL_FEED_PRECISION = 1e10;
+    uint256 private constant PRECISION = 1e18;
+    uint256 private constant LIQUIDATION_THRESHOLD = 50;
+    uint256 private constant LIQUIDATION_PRECISION = 100;
+    uint256 private constant LIQUIDATION_BONUS = 10;
+    uint256 private constant MIN_HEALTH_FACTOR = 1e18;
+
+    address[] private s_collateralTokens;
+
+    mapping(address collateralToken => address priceFeed) private s_priceFeeds;
+    mapping(address user => mapping(address collateralToken => uint256 amount)) private s_collateralDeposited;
+    mapping(address user => uint256 amount) private s_DSCMinted;
+    DecentralizedStableCoin private immutable i_dsc;
+
+    event CollateralDeposit(address indexed user, address indexed token, uint256 indexed amount);
+    event CollateralRedeemed(address indexed redeemFrom, address indexed redeemTo, address token, uint256 amount);
+
+    modifier moreThanZero(uint256 amount) {
+        if (amount == 0) {
+            revert DSCEngine__MustMoreThanZero();
+        }
+        _;
+    }
+
+    modifier isAllowedToken(address tokenAddress) {
+        if (s_priceFeeds[tokenAddress] == address(0)) {
+            revert DSCEngine__TokenNotAllowed(tokenAddress);
+        }
+        _;
+    }
+
+    constructor(address[] memory tokenAddresses, address[] memory priceFeedAddresses, address dscAddress) {
+        if (tokenAddresses.length != priceFeedAddresses.length) {
+            revert DSCEngine__TokenAddressesAndPriceFeedAddressesAmountsDontMatch();
+        }
+        if (dscAddress == address(0)) {
+            revert DSCEngine__AddressCantBeZero();
+        }
+        for (uint256 i = 0; i < tokenAddresses.length; i++) {
+            if (tokenAddresses[i] == address(0) || priceFeedAddresses[i] == address(0)) {
+                revert DSCEngine__AddressCantBeZero();
+            }
+            s_priceFeeds[tokenAddresses[i]] = priceFeedAddresses[i];
+            s_collateralTokens.push(tokenAddresses[i]);
+        }
+        i_dsc = DecentralizedStableCoin(dscAddress);
+    }
+
+    function depositCollateral(address tokenCollateralAddress, uint256 amount)
+        public
+        isAllowedToken(tokenCollateralAddress)
+        moreThanZero(amount)
+        nonReentrant
+    {
+        s_collateralDeposited[msg.sender][tokenCollateralAddress] += amount;
+        emit CollateralDeposit(msg.sender, tokenCollateralAddress, amount);
+        bool success = IERC20(tokenCollateralAddress).transferFrom(msg.sender, address(this), amount);
+        if (!success) {
+            revert DSCEngine__TransferFailed();
+        }
+    }
+
+    function depositCollateralAndMintDsc(address tokenCollateralAddress, uint256 amountCollateral, uint256 amountMint)
+        external
+    {
+        depositCollateral(tokenCollateralAddress, amountCollateral);
+        mintDsc(amountMint);
+    }
+
+    function redeemCollateralForDSC(address collateralTokenToRedeem, uint256 amountToRedeem, uint256 amountToBurn)
+        external
+    {
+        burnDsc(amountToBurn);
+        redeemCollateral(collateralTokenToRedeem, amountToRedeem);
+        _revertIfBrokenHealthFactor(msg.sender);
+    }
+
+    function redeemCollateral(address collateralToken, uint256 redeemAmount)
+        public
+        isAllowedToken(collateralToken)
+        moreThanZero(redeemAmount)
+        nonReentrant
+    {
+        _redeemCollateral(msg.sender, msg.sender, collateralToken, redeemAmount);
+        _revertIfBrokenHealthFactor(msg.sender);
+    }
+
+    function mintDsc(uint256 amount) public moreThanZero(amount) nonReentrant {
+        s_DSCMinted[msg.sender] += amount;
+        _revertIfBrokenHealthFactor(msg.sender);
+        bool success = i_dsc.mint(msg.sender, amount);
+        if (!success) {
+            revert DSCEngine__MintFailed();
+        }
+    }
+
+    function burnDsc(uint256 amountToBurn) public moreThanZero(amountToBurn) nonReentrant {
+        _burnDsc(amountToBurn, msg.sender, msg.sender);
+    }
+
+    function liquidate(address collateralToken, address user, uint256 debtToCover)
+        external
+        moreThanZero(debtToCover)
+        isAllowedToken(collateralToken)
+        nonReentrant
+    {
+        uint256 startingHealthFactor = _healthFactor(user);
+        if (startingHealthFactor > MIN_HEALTH_FACTOR) {
+            revert DSCEngine__HealthFactorIsOk();
+        }
+        uint256 tokenAmountFromDebtCovered = getTokenAmountFromUsd(collateralToken, debtToCover);
+        uint256 bonusCollateral = (tokenAmountFromDebtCovered * LIQUIDATION_BONUS) / LIQUIDATION_PRECISION;
+        _redeemCollateral(user, msg.sender, collateralToken, tokenAmountFromDebtCovered + bonusCollateral);
+        _burnDsc(debtToCover, user, msg.sender);
+
+        uint256 endingHealthFactor = _healthFactor(user);
+        if (endingHealthFactor < startingHealthFactor) {
+            revert DSCEngine__HealthFactorIsNotImproved();
+        }
+
+        _revertIfBrokenHealthFactor(msg.sender);
+    }
+
+    
+    ///////////////////
+    // Private Functions
+    ///////////////////
+
+    function _redeemCollateral(
+        address collateralFrom,
+        address collateralTo,
+        address collateralTokenAddress,
+        uint256 redeemAmount
+    ) private {
+        s_collateralDeposited[collateralFrom][collateralTokenAddress] -= redeemAmount;
+        emit CollateralRedeemed(collateralFrom, collateralTo, collateralTokenAddress, redeemAmount);
+        bool success = IERC20(collateralTokenAddress).transfer(collateralTo, redeemAmount);
+        if (!success) {
+            revert DSCEngine__TransferFailed();
+        }
+    }
+
+    function _burnDsc(uint256 amountDscToBurn, address onBehalfOf, address dscFrom) private {
+        s_DSCMinted[onBehalfOf] -= amountDscToBurn;
+        bool success = i_dsc.transferFrom(dscFrom, address(this), amountDscToBurn);
+        if (!success) {
+            revert DSCEngine__TransferFailed();
+        }
+        i_dsc.burn(amountDscToBurn);
+    }
+    //////////////////////////////
+    // Private & Internal View & Pure Functions
+    //////////////////////////////
+
+    function _getAccountInformation(address user)
+        private
+        view
+        returns (uint256 totalDscMint, uint256 collaetralValueInUsd)
+    {
+        totalDscMint = s_DSCMinted[user];
+        collaetralValueInUsd = getAccountCollateralValue(user);
+        return (totalDscMint, collaetralValueInUsd);
+    }
+
+    function _getUsdValue(address token, uint256 amount) private view returns (uint256) {
+        AggregatorV3Interface priceFeed = AggregatorV3Interface(s_priceFeeds[token]);
+        (, int256 price,,,) = priceFeed.staleCheckLatestRoundData();
+        return ((uint256(price) * ADDITIONAL_FEED_PRECISION) * amount) / PRECISION;
+    }
+
+    function _revertIfBrokenHealthFactor(address user) private view {
+        uint256 userHealthFactor = _healthFactor(user);
+        if (userHealthFactor < MIN_HEALTH_FACTOR) {
+            revert DSCEngine__BreakHealthFactor(userHealthFactor);
+        }
+    }
+
+    function _healthFactor(address user) private view returns (uint256) {
+        uint256 totalCollateralValue = getAccountCollateralValue(user);
+        uint256 totalDscMinted = s_DSCMinted[user];
+        return _calculateHealthFactor(totalDscMinted, totalCollateralValue);
+    }
+
+    function _calculateHealthFactor(uint256 totalDscMinted, uint256 totalCollateralValue)
+        internal
+        pure
+        returns (uint256)
+    {
+        if (totalDscMinted == 0) return type(uint256).max;
+        uint256 thresholdValue = (totalCollateralValue * LIQUIDATION_THRESHOLD) / LIQUIDATION_PRECISION;
+        return (thresholdValue * PRECISION) / totalDscMinted;
+    }
+
+    ////////////////////////////////////////////////////////////////////////////
+    ////////////////////////////////////////////////////////////////////////////
+    // External & Public View & Pure Functions
+    ////////////////////////////////////////////////////////////////////////////
+    ////////////////////////////////////////////////////////////////////////////
+
+    function calculateHealthFactor(uint256 totalDscMinted, uint256 collateralValueInUsd)
+        external
+        pure
+        returns (uint256)
+    {
+        return _calculateHealthFactor(totalDscMinted, collateralValueInUsd);
+    }
+
+    function getAccountInformation(address user)
+        external
+        view
+        returns (uint256 totalDscMinted, uint256 collateralValueInUsd)
+    {
+        return _getAccountInformation(user);
+    }
+
+    function getUsdValue(address token, uint256 amount) external view returns (uint256) {
+        return _getUsdValue(token, amount);
+    }
+
+    function getAccountCollateralValue(address user) public view returns (uint256 totalCollateralValue) {
+        for (uint256 index = 0; index < s_collateralTokens.length; index++) {
+            address token = s_collateralTokens[index];
+            uint256 amount = s_collateralDeposited[user][token];
+            totalCollateralValue += _getUsdValue(token, amount);
+        }
+        return totalCollateralValue;
+    }
+
+    function getCollateralBalanceOfUser(address user, address token) external view returns (uint256) {
+        return s_collateralDeposited[user][token];
+    }
+
+    function getTokenAmountFromUsd(address token, uint256 usdAmountInWei) public view returns (uint256) {
+        AggregatorV3Interface priceFeeds = AggregatorV3Interface(s_priceFeeds[token]);
+        (, int256 price,,,) = priceFeeds.staleCheckLatestRoundData();
+
+        return (usdAmountInWei * PRECISION) / (uint256(price) * ADDITIONAL_FEED_PRECISION);
+    }
+
+    function getPrecision() external pure returns (uint256) {
+        return PRECISION;
+    }
+
+    function getAdditionalFeedPrecision() external pure returns (uint256) {
+        return ADDITIONAL_FEED_PRECISION;
+    }
+
+    function getLiquidationThreshold() external pure returns (uint256) {
+        return LIQUIDATION_THRESHOLD;
+    }
+
+    function getLiquidationBonus() external pure returns (uint256) {
+        return LIQUIDATION_BONUS;
+    }
+
+    function getLiquidationPrecision() external pure returns (uint256) {
+        return LIQUIDATION_PRECISION;
+    }
+
+    function getMinHealthFactor() external pure returns (uint256) {
+        return MIN_HEALTH_FACTOR;
+    }
+
+    function getCollateralTokens() external view returns (address[] memory) {
+        return s_collateralTokens;
+    }
+
+    function getDsc() external view returns (address) {
+        return address(i_dsc);
+    }
+
+    function getCollateralTokenPriceFeed(address token) external view returns (address) {
+        return s_priceFeeds[token];
+    }
+
+    function getHealthFactor(address user) external view returns (uint256) {
+        return _healthFactor(user);
+    }
+}
