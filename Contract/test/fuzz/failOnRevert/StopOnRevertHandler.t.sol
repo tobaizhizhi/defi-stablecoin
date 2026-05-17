@@ -5,14 +5,14 @@ import {Test} from "forge-std/Test.sol";
 import {HelperConfig} from "../../../script/HelperConfig.s.sol";
 import {DSCEngine} from "../../../src/DSCEngine.sol";
 import {DecentralizedStableCoin} from "../../../src/DecentralizedStableCoin.sol";
-import {ERC20Mock} from "../../mocks/ERC20Mock.sol";
+import {DecimalsERC20Mock} from "../../mocks/DecimalsERC20Mock.sol";
 import {MockV3Aggregator} from "../../mocks/MockV3Aggregator.sol";
 
 contract StopOnRevertHandler is Test {
     DSCEngine public dsce;
     DecentralizedStableCoin public dsc;
-    ERC20Mock public weth;
-    ERC20Mock public wbtc;
+    DecimalsERC20Mock public weth;
+    DecimalsERC20Mock public wbtc;
     MockV3Aggregator public wethUsdPriceFeed;
     MockV3Aggregator public wbtcUsdPriceFeed;
     address[] public usersWithCollateralDeposited;
@@ -26,15 +26,15 @@ contract StopOnRevertHandler is Test {
 
         address[] memory collateralToken = dsce.getCollateralTokens();
 
-        weth = ERC20Mock(collateralToken[0]);
-        wbtc = ERC20Mock(collateralToken[1]);
+        weth = DecimalsERC20Mock(collateralToken[0]);
+        wbtc = DecimalsERC20Mock(collateralToken[1]);
 
         wethUsdPriceFeed = MockV3Aggregator(dsce.getCollateralTokenPriceFeed(address(weth)));
         wbtcUsdPriceFeed = MockV3Aggregator(dsce.getCollateralTokenPriceFeed(address(wbtc)));
     }
 
     function mintAndDepositCollateral(uint256 collateralSeed, uint256 collateralAmount) public {
-        ERC20Mock collateralToken = _getCollaateralFromSeed(collateralSeed);
+        DecimalsERC20Mock collateralToken = _getCollaateralFromSeed(collateralSeed);
         collateralAmount = bound(collateralAmount, 1, DEPOSIT_MAX_SIZE);
 
         vm.startPrank(msg.sender);
@@ -50,7 +50,7 @@ contract StopOnRevertHandler is Test {
     }
 
     function redeemCollateral(uint256 collateralSeed,uint256 redeemAmount) public{
-        ERC20Mock collateralToken = _getCollaateralFromSeed(collateralSeed);
+        DecimalsERC20Mock collateralToken = _getCollaateralFromSeed(collateralSeed);
         uint256 maxCollateral = dsce.getCollateralBalanceOfUser(msg.sender, address(collateralToken));
         redeemAmount = bound(redeemAmount, 0, maxCollateral);
         if(redeemAmount == 0 ){
@@ -78,7 +78,7 @@ contract StopOnRevertHandler is Test {
         dsce.mintDsc(mintAmount);
     }
 
-    function _getCollaateralFromSeed(uint256 collateralSeed) private view returns (ERC20Mock) {
+    function _getCollaateralFromSeed(uint256 collateralSeed) private view returns (DecimalsERC20Mock) {
         if (collateralSeed % 2 == 0) {
             return weth;
         }

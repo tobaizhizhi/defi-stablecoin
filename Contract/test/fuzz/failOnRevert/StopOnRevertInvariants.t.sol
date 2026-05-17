@@ -5,7 +5,7 @@ import {Test,console} from "forge-std/Test.sol";
 import {HelperConfig} from "../../../script/HelperConfig.s.sol";
 import {DSCEngine} from "../../../src/DSCEngine.sol";
 import {DecentralizedStableCoin} from "../../../src/DecentralizedStableCoin.sol";
-import {ERC20Mock} from "../../mocks/ERC20Mock.sol";
+import {DecimalsERC20Mock} from "../../mocks/DecimalsERC20Mock.sol";
 import {MockV3Aggregator} from "../../mocks/MockV3Aggregator.sol";
 import {StdInvariant} from "forge-std/StdInvariant.sol";
 import {DeployDSC} from "../../../script/DeployDSC.s.sol";
@@ -33,8 +33,8 @@ contract StopOnRevertInvariants is StdInvariant, Test {
 
     function invariant_protocolMustHaveMoreValueThatTotalSupplyDollars() public view{
         uint256 totalSupply =  dsc.totalSupply();
-        uint256 wethDeposit =  ERC20Mock(weth).balanceOf(address(dsce));
-        uint256 wbtcDeposit =  ERC20Mock(wbtc).balanceOf(address(dsce));
+        uint256 wethDeposit =  DecimalsERC20Mock(weth).balanceOf(address(dsce));
+        uint256 wbtcDeposit =  DecimalsERC20Mock(wbtc).balanceOf(address(dsce));
 
         uint256 wethUsdValue = dsce.getUsdValue(address(weth), wethDeposit);
         uint256 wbtcUsdValue = dsce.getUsdValue(address(wbtc), wbtcDeposit);

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Foundry Solidity Workflow"
+  short_description: "Build and debug Solidity with Foundry"
+  default_prompt: "Use $foundry-solidity-workflow to implement, test, and debug a Foundry Solidity task."

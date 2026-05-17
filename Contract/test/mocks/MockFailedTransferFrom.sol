@@ -34,9 +34,7 @@ contract DecentralizedStableCoin is ERC20Burnable, Ownable {
         return false;
     }
 
-    function transfer(address /*recipient*/, uint256 /*amount*/)public pure override returns(bool){
-        return false; 
-    }
+
 
     function transferFrom(address /*from*/ ,address /*to */, uint256/*Amount */)public pure override returns(bool){
         return false;

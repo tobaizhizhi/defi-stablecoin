@@ -6,7 +6,7 @@ import {HelperConfig} from "../../script/HelperConfig.s.sol";
 import {DecentralizedStableCoin} from "../../src/DecentralizedStableCoin.sol";
 import {DSCEngine} from "../../src/DSCEngine.sol";
 import {AggregatorV3Interface} from "../../src/Libraries/OracleLib.sol";
-import {ERC20Mock} from "../mocks/ERC20Mock.sol";
+import {DecimalsERC20Mock} from "../mocks/DecimalsERC20Mock.sol";
 import {MockV3Aggregator} from "../mocks/MockV3Aggregator.sol";
 import {DecentralizedStableCoin as MockFailedTransfer} from "../mocks/MockFailedTransfer.sol";
 import {DecentralizedStableCoin as MockFailedTransferFrom} from "../mocks/MockFailedTransferFrom.sol";
@@ -43,8 +43,8 @@ contract DSCEngineTest is Test {
             vm.deal(user, STARTING_USER_BALANCE);
         }
 
-        ERC20Mock(weth).mint(user, STARTING_USER_BALANCE);
-        ERC20Mock(wbtc).mint(user, STARTING_USER_BALANCE);
+        DecimalsERC20Mock(weth).mint(user, STARTING_USER_BALANCE);
+        DecimalsERC20Mock(wbtc).mint(user, STARTING_USER_BALANCE);
     }
 
     //////////////////////
@@ -65,8 +65,8 @@ contract DSCEngineTest is Test {
     function testConstructorSetsPriceFeedForEachToken() public {
         MockV3Aggregator ethFeed = new MockV3Aggregator(8, 2_000e8);
         MockV3Aggregator btcFeed = new MockV3Aggregator(8, 1_000e8);
-        ERC20Mock wethMock = new ERC20Mock("WETH", "WETH", address(this), 1e18);
-        ERC20Mock wbtcMock = new ERC20Mock("WBTC", "WBTC", address(this), 1e18);
+        DecimalsERC20Mock wethMock = new DecimalsERC20Mock("WETH", "WETH", 18, address(this), 1e18);
+        DecimalsERC20Mock wbtcMock = new DecimalsERC20Mock("WBTC", "WBTC", 8, address(this), 1e8);
         DecentralizedStableCoin localDsc = new DecentralizedStableCoin();
 
         address[] memory tokenAddresses = new address[](2);
@@ -79,7 +79,9 @@ contract DSCEngineTest is Test {
         DSCEngine localDsce = new DSCEngine(tokenAddresses, priceFeedAddresses, address(localDsc));
 
         assertEq(localDsce.getUsdValue(address(wethMock), 1e18), 2_000e18);
-        assertEq(localDsce.getUsdValue(address(wbtcMock), 1e18), 1_000e18);
+        assertEq(localDsce.getUsdValue(address(wbtcMock), 1e8), 1_000e18);
+        assertEq(uint256(localDsce.getCollateralTokenDecimals(address(wbtcMock))), 8);
+        assertEq(uint256(localDsce.getPriceFeedDecimals(address(wbtcMock))), 8);
     }
 
     function testRevertsIfTokenAddressIsZero() public {
@@ -136,13 +138,58 @@ contract DSCEngineTest is Test {
         assertEq(actualTokenAmount, expectedTokenAmount);
     }
 
+    function testGetUsdValueHandlesEightDecimalsCollateral() public {
+        MockV3Aggregator btcFeed = new MockV3Aggregator(8, 100_000e8);
+        DecimalsERC20Mock wbtcMock = new DecimalsERC20Mock("WBTC", "WBTC", 8, address(this), 2e8);
+        DecentralizedStableCoin localDsc = new DecentralizedStableCoin();
+
+        address[] memory tokenAddresses = new address[](1);
+        address[] memory priceFeedAddresses = new address[](1);
+        tokenAddresses[0] = address(wbtcMock);
+        priceFeedAddresses[0] = address(btcFeed);
+
+        DSCEngine localDsce = new DSCEngine(tokenAddresses, priceFeedAddresses, address(localDsc));
+        assertEq(localDsce.getUsdValue(address(wbtcMock), 1e8), 100_000e18);
+    }
+
+    function testGetTokenAmountFromUsdHandlesEightDecimalsCollateral() public {
+        MockV3Aggregator btcFeed = new MockV3Aggregator(8, 100_000e8);
+        DecimalsERC20Mock wbtcMock = new DecimalsERC20Mock("WBTC", "WBTC", 8, address(this), 2e8);
+        DecentralizedStableCoin localDsc = new DecentralizedStableCoin();
+
+        address[] memory tokenAddresses = new address[](1);
+        address[] memory priceFeedAddresses = new address[](1);
+        tokenAddresses[0] = address(wbtcMock);
+        priceFeedAddresses[0] = address(btcFeed);
+
+        DSCEngine localDsce = new DSCEngine(tokenAddresses, priceFeedAddresses, address(localDsc));
+        assertEq(localDsce.getTokenAmountFromUsd(address(wbtcMock), 100_000e18), 1e8);
+    }
+
+    function testGetUsdAndTokenAmountRoundTripForEightDecimalsCollateral() public {
+        MockV3Aggregator btcFeed = new MockV3Aggregator(8, 100_000e8);
+        DecimalsERC20Mock wbtcMock = new DecimalsERC20Mock("WBTC", "WBTC", 8, address(this), 2e8);
+        DecentralizedStableCoin localDsc = new DecentralizedStableCoin();
+
+        address[] memory tokenAddresses = new address[](1);
+        address[] memory priceFeedAddresses = new address[](1);
+        tokenAddresses[0] = address(wbtcMock);
+        priceFeedAddresses[0] = address(btcFeed);
+
+        DSCEngine localDsce = new DSCEngine(tokenAddresses, priceFeedAddresses, address(localDsc));
+        uint256 tokenAmount = 15_000_000; // 0.15 WBTC with 8 decimals
+        uint256 usdValue = localDsce.getUsdValue(address(wbtcMock), tokenAmount);
+        uint256 convertedBack = localDsce.getTokenAmountFromUsd(address(wbtcMock), usdValue);
+        assertEq(convertedBack, tokenAmount);
+    }
+
     function testCalculateHealthFactorReturnsMaxIfNoDscMinted() public {
         assertEq(dsce.calculateHealthFactor(0, 1 ether), type(uint256).max);
     }
 
     function testRevertsIfCollateralZero() public {
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         vm.expectRevert(DSCEngine.DSCEngine__MustMoreThanZero.selector);
         dsce.depositCollateral(weth, 0);
         vm.stopPrank();
@@ -152,7 +199,7 @@ contract DSCEngineTest is Test {
     // depositCollateral Tests //
     ///////////////////////////////////////
     function testRevertsIfTokenNotAllowed() public {
-        ERC20Mock randomToken = new ERC20Mock("RANDOM", "RND", user, STARTING_USER_BALANCE);
+        DecimalsERC20Mock randomToken = new DecimalsERC20Mock("RANDOM", "RND", 18, user, STARTING_USER_BALANCE);
 
         vm.startPrank(user);
         randomToken.approve(address(dsce), amountCollateral);
@@ -169,7 +216,7 @@ contract DSCEngineTest is Test {
 
     function testCanDepositCollateralAndUpdateUserBalance() public {
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         dsce.depositCollateral(weth, amountCollateral);
         vm.stopPrank();
 
@@ -178,16 +225,16 @@ contract DSCEngineTest is Test {
     }
 
     function testCanDepositCollateralAndTransferTokenToDSCEngine() public {
-        uint256 startingUserTokenBalance = ERC20Mock(weth).balanceOf(user);
-        uint256 startingEngineTokenBalance = ERC20Mock(weth).balanceOf(address(dsce));
+        uint256 startingUserTokenBalance = DecimalsERC20Mock(weth).balanceOf(user);
+        uint256 startingEngineTokenBalance = DecimalsERC20Mock(weth).balanceOf(address(dsce));
 
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         dsce.depositCollateral(weth, amountCollateral);
         vm.stopPrank();
 
-        assertEq(ERC20Mock(weth).balanceOf(user), startingUserTokenBalance - amountCollateral);
-        assertEq(ERC20Mock(weth).balanceOf(address(dsce)), startingEngineTokenBalance + amountCollateral);
+        assertEq(DecimalsERC20Mock(weth).balanceOf(user), startingUserTokenBalance - amountCollateral);
+        assertEq(DecimalsERC20Mock(weth).balanceOf(address(dsce)), startingEngineTokenBalance + amountCollateral);
     }
 
     function testCanGetAccountCollateralValueAcrossTwoCollateralTokens() public {
@@ -195,8 +242,8 @@ contract DSCEngineTest is Test {
         uint256 wbtcAmount = 2 ether;
 
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), wethAmount);
-        ERC20Mock(wbtc).approve(address(dsce), wbtcAmount);
+        DecimalsERC20Mock(weth).approve(address(dsce), wethAmount);
+        DecimalsERC20Mock(wbtc).approve(address(dsce), wbtcAmount);
         dsce.depositCollateral(weth, wethAmount);
         dsce.depositCollateral(wbtc, wbtcAmount);
         vm.stopPrank();
@@ -232,7 +279,7 @@ contract DSCEngineTest is Test {
 
     function testEmitCollateralDepositEvent() public {
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
 
         vm.expectEmit(true, true, true, false, address(dsce));
         emit CollateralDeposit(user, weth, amountCollateral);
@@ -252,7 +299,7 @@ contract DSCEngineTest is Test {
 
     function testCanMintDscAfterDepositingCollateral() public {
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         dsce.depositCollateral(weth, amountCollateral);
         dsce.mintDsc(AMOUNT_TO_MINT);
         vm.stopPrank();
@@ -264,7 +311,7 @@ contract DSCEngineTest is Test {
 
     function testRevertsIfMintBreaksHealthFactor() public {
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         dsce.depositCollateral(weth, amountCollateral);
         vm.stopPrank();
 
@@ -284,7 +331,7 @@ contract DSCEngineTest is Test {
 
     function testRevertsIfMintDscReturnsFalse() public {
         MockV3Aggregator priceFeed = new MockV3Aggregator(8, 2_000e8);
-        ERC20Mock collateralToken = new ERC20Mock("WETH", "WETH", user, amountCollateral);
+        DecimalsERC20Mock collateralToken = new DecimalsERC20Mock("WETH", "WETH", 18, user, amountCollateral);
         MockFailedMintDSC failedMintDsc = new MockFailedMintDSC();
 
         address[] memory tokenAddresses = new address[](1);
@@ -320,7 +367,7 @@ contract DSCEngineTest is Test {
         uint256 burnAmount = 40 ether;
 
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         dsce.depositCollateralAndMintDsc(weth, amountCollateral, AMOUNT_TO_MINT);
         dsc.approve(address(dsce), burnAmount);
         dsce.burnDsc(burnAmount);
@@ -333,7 +380,7 @@ contract DSCEngineTest is Test {
 
     function testRevertsIfBurnDscWithoutAllowance() public {
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         dsce.depositCollateralAndMintDsc(weth, amountCollateral, AMOUNT_TO_MINT);
         vm.expectRevert();
         dsce.burnDsc(1 ether);
@@ -346,7 +393,7 @@ contract DSCEngineTest is Test {
 
     function testRevertsIfTransferFromFailsInBurnDsc() public {
         MockV3Aggregator priceFeed = new MockV3Aggregator(8, 2_000e8);
-        ERC20Mock collateralToken = new ERC20Mock("WETH", "WETH", address(this), 1e18);
+        DecimalsERC20Mock collateralToken = new DecimalsERC20Mock("WETH", "WETH", 18, address(this), 1e18);
         MockFailedTransferFrom failedTransferFromDsc = new MockFailedTransferFrom();
 
         address[] memory tokenAddresses = new address[](1);
@@ -360,8 +407,8 @@ contract DSCEngineTest is Test {
         failedTransferFromDsc.mint(user, burnAmount);
         failedTransferFromDsc.transferOwnership(address(localDsce));
 
-        // s_DSCMinted is mapping(address => uint256) at slot 3.
-        bytes32 dscMintedSlot = keccak256(abi.encode(user, uint256(3)));
+        // s_DSCMinted is mapping(address => uint256) at slot 5.
+        bytes32 dscMintedSlot = keccak256(abi.encode(user, uint256(5)));
         vm.store(address(localDsce), dscMintedSlot, bytes32(burnAmount));
 
         vm.prank(user);
@@ -378,7 +425,7 @@ contract DSCEngineTest is Test {
     /////////////////////////////////////////////////
     function testCanDepositCollateralAndMintDsc() public {
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         dsce.depositCollateralAndMintDsc(weth, amountCollateral, AMOUNT_TO_MINT);
         vm.stopPrank();
 
@@ -395,7 +442,7 @@ contract DSCEngineTest is Test {
         uint256 amountToMintThatBreaksHealthFactor = (collateralValueInUsd / 2) + 1;
 
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         vm.expectRevert();
         dsce.depositCollateralAndMintDsc(weth, amountCollateral, amountToMintThatBreaksHealthFactor);
         vm.stopPrank();
@@ -414,22 +461,22 @@ contract DSCEngineTest is Test {
         uint256 amountToRedeem = 1 ether;
 
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         dsce.depositCollateral(weth, amountCollateral);
         dsce.redeemCollateral(weth, amountToRedeem);
         vm.stopPrank();
 
         uint256 collateralBalance = dsce.getCollateralBalanceOfUser(user, weth);
         assertEq(collateralBalance, amountCollateral - amountToRedeem);
-        assertEq(ERC20Mock(weth).balanceOf(user), amountToRedeem);
-        assertEq(ERC20Mock(weth).balanceOf(address(dsce)), amountCollateral - amountToRedeem);
+        assertEq(DecimalsERC20Mock(weth).balanceOf(user), amountToRedeem);
+        assertEq(DecimalsERC20Mock(weth).balanceOf(address(dsce)), amountCollateral - amountToRedeem);
     }
 
     function testEmitCollateralRedeemedEvent() public {
         uint256 amountToRedeem = 1 ether;
 
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         dsce.depositCollateral(weth, amountCollateral);
 
         vm.expectEmit(true, true, false, true, address(dsce));
@@ -445,7 +492,7 @@ contract DSCEngineTest is Test {
     }
 
     function testRevertsIfRedeemCollateralTokenNotAllowed() public {
-        ERC20Mock randomToken = new ERC20Mock("RANDOM", "RND", user, STARTING_USER_BALANCE);
+        DecimalsERC20Mock randomToken = new DecimalsERC20Mock("RANDOM", "RND", 18, user, STARTING_USER_BALANCE);
         vm.prank(user);
         vm.expectRevert(abi.encodeWithSelector(DSCEngine.DSCEngine__TokenNotAllowed.selector, address(randomToken)));
         dsce.redeemCollateral(address(randomToken), 1 ether);
@@ -456,7 +503,7 @@ contract DSCEngineTest is Test {
         uint256 amountToRedeem = 1 ether;
 
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         dsce.depositCollateralAndMintDsc(weth, amountCollateral, mintAmount);
 
         uint256 expectedHealthFactor =
@@ -471,8 +518,8 @@ contract DSCEngineTest is Test {
         uint256 collateralBalance = dsce.getCollateralBalanceOfUser(user, weth);
         assertEq(totalDscMinted, mintAmount);
         assertEq(collateralBalance, amountCollateral);
-        assertEq(ERC20Mock(weth).balanceOf(user), STARTING_USER_BALANCE - amountCollateral);
-        assertEq(ERC20Mock(weth).balanceOf(address(dsce)), amountCollateral);
+        assertEq(DecimalsERC20Mock(weth).balanceOf(user), STARTING_USER_BALANCE - amountCollateral);
+        assertEq(DecimalsERC20Mock(weth).balanceOf(address(dsce)), amountCollateral);
     }
 
     function testRevertsIfRedeemCollateralTransferFails() public {
@@ -508,7 +555,7 @@ contract DSCEngineTest is Test {
         uint256 redeemAmount = 1 ether;
 
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         dsce.depositCollateralAndMintDsc(weth, amountCollateral, AMOUNT_TO_MINT);
         dsc.approve(address(dsce), AMOUNT_TO_MINT);
         dsce.redeemCollateralForDSC(weth, redeemAmount, AMOUNT_TO_MINT);
@@ -528,7 +575,7 @@ contract DSCEngineTest is Test {
 
     function testRevertsIfDscAllowanceMissingInRedeemCollateralForDsc() public {
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         dsce.depositCollateralAndMintDsc(weth, amountCollateral, AMOUNT_TO_MINT);
         vm.expectRevert();
         dsce.redeemCollateralForDSC(weth, 1 ether, AMOUNT_TO_MINT);
@@ -542,7 +589,7 @@ contract DSCEngineTest is Test {
 
     function testRevertsAndRollsBackIfRedeemFailsAfterBurnInRedeemCollateralForDsc() public {
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         dsce.depositCollateralAndMintDsc(weth, amountCollateral, AMOUNT_TO_MINT);
         dsc.approve(address(dsce), AMOUNT_TO_MINT);
         vm.expectRevert(DSCEngine.DSCEngine__MustMoreThanZero.selector);
@@ -564,14 +611,14 @@ contract DSCEngineTest is Test {
     }
 
     function testRevertsIfLiquidateTokenNotAllowed() public {
-        ERC20Mock randomToken = new ERC20Mock("RANDOM", "RND", user, STARTING_USER_BALANCE);
+        DecimalsERC20Mock randomToken = new DecimalsERC20Mock("RANDOM", "RND", 18, user, STARTING_USER_BALANCE);
         vm.expectRevert(abi.encodeWithSelector(DSCEngine.DSCEngine__TokenNotAllowed.selector, address(randomToken)));
         dsce.liquidate(address(randomToken), user, 1 ether);
     }
 
     function testRevertsIfLiquidateHealthFactorIsOk() public {
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         dsce.depositCollateralAndMintDsc(weth, amountCollateral, 5_000 ether);
         vm.stopPrank();
 
@@ -583,20 +630,20 @@ contract DSCEngineTest is Test {
         uint256 debtToCover = 1_000 ether;
 
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         dsce.depositCollateralAndMintDsc(weth, amountCollateral, 10_000 ether);
         vm.stopPrank();
 
-        ERC20Mock(weth).mint(liquidator, amountCollateral);
+        DecimalsERC20Mock(weth).mint(liquidator, amountCollateral);
         vm.startPrank(liquidator);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         dsce.depositCollateralAndMintDsc(weth, amountCollateral, 5_000 ether);
         vm.stopPrank();
 
         MockV3Aggregator(ethUsdPriceFeed).updateAnswer(1_500e8);
 
         uint256 startingUserHealthFactor = dsce.getHealthFactor(user);
-        uint256 startingLiquidatorWethBalance = ERC20Mock(weth).balanceOf(liquidator);
+        uint256 startingLiquidatorWethBalance = DecimalsERC20Mock(weth).balanceOf(liquidator);
         uint256 userStartingCollateral = dsce.getCollateralBalanceOfUser(user, weth);
         uint256 userStartingDebt;
         (userStartingDebt,) = dsce.getAccountInformation(user);
@@ -618,20 +665,20 @@ contract DSCEngineTest is Test {
         assertGt(endingUserHealthFactor, startingUserHealthFactor);
         assertEq(userEndingDebt, userStartingDebt - debtToCover);
         assertEq(dsce.getCollateralBalanceOfUser(user, weth), userStartingCollateral - totalCollateralRedeemed);
-        assertEq(ERC20Mock(weth).balanceOf(liquidator), startingLiquidatorWethBalance + totalCollateralRedeemed);
+        assertEq(DecimalsERC20Mock(weth).balanceOf(liquidator), startingLiquidatorWethBalance + totalCollateralRedeemed);
     }
 
     function testRevertsIfLiquidationDoesNotImproveHealthFactor() public {
         uint256 debtToCover = 1_000 ether;
 
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         dsce.depositCollateralAndMintDsc(weth, amountCollateral, 10_000 ether);
         vm.stopPrank();
 
-        ERC20Mock(weth).mint(liquidator, amountCollateral);
+        DecimalsERC20Mock(weth).mint(liquidator, amountCollateral);
         vm.startPrank(liquidator);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         dsce.depositCollateralAndMintDsc(weth, amountCollateral, 5_000 ether);
         dsc.approve(address(dsce), debtToCover);
         vm.stopPrank();
@@ -656,13 +703,13 @@ contract DSCEngineTest is Test {
         uint256 debtToCover = 1_000 ether;
 
         vm.startPrank(user);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         dsce.depositCollateralAndMintDsc(weth, amountCollateral, 10_000 ether);
         vm.stopPrank();
 
-        ERC20Mock(weth).mint(liquidator, amountCollateral);
+        DecimalsERC20Mock(weth).mint(liquidator, amountCollateral);
         vm.startPrank(liquidator);
-        ERC20Mock(weth).approve(address(dsce), amountCollateral);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
         dsce.depositCollateralAndMintDsc(weth, amountCollateral, 10_000 ether);
         dsc.approve(address(dsce), debtToCover);
         vm.stopPrank();
@@ -671,7 +718,7 @@ contract DSCEngineTest is Test {
 
         uint256 liquidatorStartingDebt;
         (liquidatorStartingDebt,) = dsce.getAccountInformation(liquidator);
-        uint256 liquidatorStartingWethBalance = ERC20Mock(weth).balanceOf(liquidator);
+        uint256 liquidatorStartingWethBalance = DecimalsERC20Mock(weth).balanceOf(liquidator);
         uint256 expectedLiquidatorHealthFactor = dsce.getHealthFactor(liquidator);
 
         vm.prank(liquidator);
@@ -683,6 +730,6 @@ contract DSCEngineTest is Test {
         uint256 liquidatorEndingDebt;
         (liquidatorEndingDebt,) = dsce.getAccountInformation(liquidator);
         assertEq(liquidatorEndingDebt, liquidatorStartingDebt);
-        assertEq(ERC20Mock(weth).balanceOf(liquidator), liquidatorStartingWethBalance);
+        assertEq(DecimalsERC20Mock(weth).balanceOf(liquidator), liquidatorStartingWethBalance);
     }
 }

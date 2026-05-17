@@ -4,6 +4,8 @@ pragma solidity ^0.8.24;
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {DecentralizedStableCoin} from "./DecentralizedStableCoin.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20Metadata} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {AggregatorV3Interface, OracleLib} from "./Libraries/OracleLib.sol";
 
 contract DSCEngine is ReentrancyGuard {
@@ -29,6 +31,8 @@ contract DSCEngine is ReentrancyGuard {
     address[] private s_collateralTokens;
 
     mapping(address collateralToken => address priceFeed) private s_priceFeeds;
+    mapping(address collateralToken => uint8 tokenDecimals) private s_tokenDecimals;
+    mapping(address collateralToken => uint8 priceFeedDecimals) private s_priceFeedDecimals;
     mapping(address user => mapping(address collateralToken => uint256 amount)) private s_collateralDeposited;
     mapping(address user => uint256 amount) private s_DSCMinted;
     DecentralizedStableCoin private immutable i_dsc;
@@ -62,6 +66,8 @@ contract DSCEngine is ReentrancyGuard {
                 revert DSCEngine__AddressCantBeZero();
             }
             s_priceFeeds[tokenAddresses[i]] = priceFeedAddresses[i];
+            s_tokenDecimals[tokenAddresses[i]] = IERC20Metadata(tokenAddresses[i]).decimals();
+            s_priceFeedDecimals[tokenAddresses[i]] = AggregatorV3Interface(priceFeedAddresses[i]).decimals();
             s_collateralTokens.push(tokenAddresses[i]);
         }
         i_dsc = DecentralizedStableCoin(dscAddress);
@@ -126,7 +132,7 @@ contract DSCEngine is ReentrancyGuard {
         nonReentrant
     {
         uint256 startingHealthFactor = _healthFactor(user);
-        if (startingHealthFactor > MIN_HEALTH_FACTOR) {
+        if (startingHealthFactor >= MIN_HEALTH_FACTOR) {
             revert DSCEngine__HealthFactorIsOk();
         }
         uint256 tokenAmountFromDebtCovered = getTokenAmountFromUsd(collateralToken, debtToCover);
@@ -186,7 +192,8 @@ contract DSCEngine is ReentrancyGuard {
     function _getUsdValue(address token, uint256 amount) private view returns (uint256) {
         AggregatorV3Interface priceFeed = AggregatorV3Interface(s_priceFeeds[token]);
         (, int256 price,,,) = priceFeed.staleCheckLatestRoundData();
-        return ((uint256(price) * ADDITIONAL_FEED_PRECISION) * amount) / PRECISION;
+        uint256 tokenAmountInWei = Math.mulDiv(amount, PRECISION, 10 ** s_tokenDecimals[token]);
+        return Math.mulDiv(uint256(price), tokenAmountInWei, 10 ** s_priceFeedDecimals[token]);
     }
 
     function _revertIfBrokenHealthFactor(address user) private view {
@@ -254,8 +261,8 @@ contract DSCEngine is ReentrancyGuard {
     function getTokenAmountFromUsd(address token, uint256 usdAmountInWei) public view returns (uint256) {
         AggregatorV3Interface priceFeeds = AggregatorV3Interface(s_priceFeeds[token]);
         (, int256 price,,,) = priceFeeds.staleCheckLatestRoundData();
-
-        return (usdAmountInWei * PRECISION) / (uint256(price) * ADDITIONAL_FEED_PRECISION);
+        uint256 usdAmountInFeedDecimals = Math.mulDiv(usdAmountInWei, 10 ** s_priceFeedDecimals[token], PRECISION);
+        return Math.mulDiv(usdAmountInFeedDecimals, 10 ** s_tokenDecimals[token], uint256(price));
     }
 
     function getPrecision() external pure returns (uint256) {
@@ -296,5 +303,13 @@ contract DSCEngine is ReentrancyGuard {
 
     function getHealthFactor(address user) external view returns (uint256) {
         return _healthFactor(user);
+    }
+
+    function getCollateralTokenDecimals(address token) external view returns (uint8) {
+        return s_tokenDecimals[token];
+    }
+
+    function getPriceFeedDecimals(address token) external view returns (uint8) {
+        return s_priceFeedDecimals[token];
     }
 }
