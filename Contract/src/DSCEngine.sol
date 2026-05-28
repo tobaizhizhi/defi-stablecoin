@@ -137,7 +137,9 @@ contract DSCEngine is ReentrancyGuard {
         }
         uint256 tokenAmountFromDebtCovered = getTokenAmountFromUsd(collateralToken, debtToCover);
         uint256 bonusCollateral = (tokenAmountFromDebtCovered * LIQUIDATION_BONUS) / LIQUIDATION_PRECISION;
-        _redeemCollateral(user, msg.sender, collateralToken, tokenAmountFromDebtCovered + bonusCollateral);
+        uint256 collateralToRedeem =
+            Math.min(tokenAmountFromDebtCovered + bonusCollateral, s_collateralDeposited[user][collateralToken]);
+        _redeemCollateral(user, msg.sender, collateralToken, collateralToRedeem);
         _burnDsc(debtToCover, user, msg.sender);
 
         uint256 endingHealthFactor = _healthFactor(user);
@@ -148,7 +150,6 @@ contract DSCEngine is ReentrancyGuard {
         _revertIfBrokenHealthFactor(msg.sender);
     }
 
-    
     ///////////////////
     // Private Functions
     ///////////////////
