@@ -662,13 +662,7 @@ contract DSCEngineTest is Test {
     /////////////////////////////////////////////////
     function testRevertsIfLiquidateDebtToCoverIsZero() public {
         vm.expectRevert(DSCEngine.DSCEngine__MustMoreThanZero.selector);
-        dsce.liquidate(weth, user, 0);
-    }
-
-    function testRevertsIfLiquidateTokenNotAllowed() public {
-        DecimalsERC20Mock randomToken = new DecimalsERC20Mock("RANDOM", "RND", 18, user, STARTING_USER_BALANCE);
-        vm.expectRevert(abi.encodeWithSelector(DSCEngine.DSCEngine__TokenNotAllowed.selector, address(randomToken)));
-        dsce.liquidate(address(randomToken), user, 1 ether);
+        dsce.liquidate(user, 0);
     }
 
     function testRevertsIfLiquidateHealthFactorIsOk() public {
@@ -678,7 +672,7 @@ contract DSCEngineTest is Test {
         vm.stopPrank();
 
         vm.expectRevert(DSCEngine.DSCEngine__HealthFactorIsOk.selector);
-        dsce.liquidate(weth, user, 100 ether);
+        dsce.liquidate(user, 100 ether);
     }
 
     function testCanLiquidateAndImproveUserHealthFactor() public {
@@ -703,14 +697,12 @@ contract DSCEngineTest is Test {
         uint256 userStartingDebt;
         (userStartingDebt,) = dsce.getAccountInformation(user);
 
-        uint256 tokenAmountFromDebtCovered = dsce.getTokenAmountFromUsd(weth, debtToCover);
-        uint256 bonusCollateral =
-            (tokenAmountFromDebtCovered * dsce.getLiquidationBonus()) / dsce.getLiquidationPrecision();
-        uint256 totalCollateralRedeemed = tokenAmountFromDebtCovered + bonusCollateral;
+        (, uint256[] memory collateralAmounts,) = dsce.previewLiquidation(user, debtToCover);
+        uint256 totalCollateralRedeemed = collateralAmounts[0];
 
         vm.startPrank(liquidator);
         dsc.approve(address(dsce), debtToCover);
-        dsce.liquidate(weth, user, debtToCover);
+        dsce.liquidate(user, debtToCover);
         vm.stopPrank();
 
         uint256 endingUserHealthFactor = dsce.getHealthFactor(user);
@@ -721,6 +713,112 @@ contract DSCEngineTest is Test {
         assertEq(userEndingDebt, userStartingDebt - debtToCover);
         assertEq(dsce.getCollateralBalanceOfUser(user, weth), userStartingCollateral - totalCollateralRedeemed);
         assertEq(DecimalsERC20Mock(weth).balanceOf(liquidator), startingLiquidatorWethBalance + totalCollateralRedeemed);
+    }
+
+    function testCanLiquidateAcrossMultipleCollateralTokensInDefaultOrder() public {
+        uint256 debtToCover = AMOUNT_TO_MINT;
+        uint256 userWethCollateral = 0.05 ether;
+        uint256 userWbtcCollateral = 0.1 ether;
+
+        vm.startPrank(user);
+        DecimalsERC20Mock(weth).approve(address(dsce), userWethCollateral);
+        DecimalsERC20Mock(wbtc).approve(address(dsce), userWbtcCollateral);
+        dsce.depositCollateral(weth, userWethCollateral);
+        dsce.depositCollateralAndMintDsc(wbtc, userWbtcCollateral, debtToCover);
+        vm.stopPrank();
+
+        DecimalsERC20Mock(weth).mint(liquidator, amountCollateral);
+        vm.startPrank(liquidator);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
+        dsce.depositCollateralAndMintDsc(weth, amountCollateral, AMOUNT_TO_MINT);
+        dsc.approve(address(dsce), debtToCover);
+        vm.stopPrank();
+
+        MockV3Aggregator(ethUsdPriceFeed).updateAnswer(1_200e8);
+        MockV3Aggregator(btcUsdPriceFeed).updateAnswer(600e8);
+
+        (address[] memory collateralTokens, uint256[] memory collateralAmounts,) =
+            dsce.previewLiquidation(user, debtToCover);
+
+        uint256 liquidatorStartingWethBalance = DecimalsERC20Mock(weth).balanceOf(liquidator);
+        uint256 liquidatorStartingWbtcBalance = DecimalsERC20Mock(wbtc).balanceOf(liquidator);
+
+        vm.prank(liquidator);
+        dsce.liquidate(user, debtToCover);
+
+        uint256 userEndingDebt;
+        (userEndingDebt,) = dsce.getAccountInformation(user);
+        assertEq(collateralTokens[0], weth);
+        assertEq(collateralTokens[1], wbtc);
+        assertEq(userEndingDebt, 0);
+        assertEq(DecimalsERC20Mock(weth).balanceOf(liquidator), liquidatorStartingWethBalance + collateralAmounts[0]);
+        assertEq(DecimalsERC20Mock(wbtc).balanceOf(liquidator), liquidatorStartingWbtcBalance + collateralAmounts[1]);
+        assertEq(dsce.getCollateralBalanceOfUser(user, weth), userWethCollateral - collateralAmounts[0]);
+        assertEq(dsce.getCollateralBalanceOfUser(user, wbtc), userWbtcCollateral - collateralAmounts[1]);
+    }
+
+    function testCanLiquidateSmallPartialDebtIfRemainingDebtIsAboveMinimum() public {
+        uint256 debtToCover = 50 ether;
+        uint256 userDebt = 1_000 ether;
+
+        vm.startPrank(user);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
+        dsce.depositCollateralAndMintDsc(weth, amountCollateral, userDebt);
+        vm.stopPrank();
+
+        DecimalsERC20Mock(weth).mint(liquidator, amountCollateral);
+        vm.startPrank(liquidator);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
+        dsce.depositCollateralAndMintDsc(weth, amountCollateral, AMOUNT_TO_MINT);
+        dsc.approve(address(dsce), debtToCover);
+        vm.stopPrank();
+
+        MockV3Aggregator(ethUsdPriceFeed).updateAnswer(150e8);
+
+        uint256 startingUserHealthFactor = dsce.getHealthFactor(user);
+
+        vm.prank(liquidator);
+        dsce.liquidate(user, debtToCover);
+
+        uint256 userEndingDebt;
+        (userEndingDebt,) = dsce.getAccountInformation(user);
+        assertEq(userEndingDebt, userDebt - debtToCover);
+        assertGt(dsce.getHealthFactor(user), startingUserHealthFactor);
+    }
+
+    function testRevertsIfProtocolCollateralCannotCoverLiquidationValue() public {
+        uint256 debtToCover = 1_000 ether;
+
+        vm.startPrank(user);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
+        dsce.depositCollateralAndMintDsc(weth, amountCollateral, debtToCover);
+        vm.stopPrank();
+
+        MockV3Aggregator(ethUsdPriceFeed).updateAnswer(50e8);
+
+        vm.expectRevert(abi.encodeWithSelector(DSCEngine.DSCEngine__InsufficientCollateralToRedeem.selector, 600 ether));
+        dsce.liquidate(user, debtToCover);
+    }
+
+    function testRevertsIfLiquidationLeavesDebtBelowMinimum() public {
+        uint256 debtToCover = 60 ether;
+        uint256 expectedRemainingDebt = 90 ether;
+
+        vm.startPrank(user);
+        DecimalsERC20Mock(weth).approve(address(dsce), amountCollateral);
+        dsce.depositCollateralAndMintDsc(weth, amountCollateral, 150 ether);
+        vm.stopPrank();
+
+        MockV3Aggregator(ethUsdPriceFeed).updateAnswer(20e8);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                DSCEngine.DSCEngine__DebtMustBeZeroOrAboveMinimum.selector,
+                expectedRemainingDebt,
+                dsce.getMinimumDscMinted()
+            )
+        );
+        dsce.liquidate(user, debtToCover);
     }
 
     function testRevertsIfLiquidationDoesNotImproveHealthFactor() public {
@@ -746,7 +844,7 @@ contract DSCEngineTest is Test {
 
         vm.prank(liquidator);
         vm.expectRevert(DSCEngine.DSCEngine__HealthFactorIsNotImproved.selector);
-        dsce.liquidate(weth, user, debtToCover);
+        dsce.liquidate(user, debtToCover);
 
         uint256 userEndingDebt;
         (userEndingDebt,) = dsce.getAccountInformation(user);
@@ -780,7 +878,7 @@ contract DSCEngineTest is Test {
         vm.expectRevert(
             abi.encodeWithSelector(DSCEngine.DSCEngine__BreakHealthFactor.selector, expectedLiquidatorHealthFactor)
         );
-        dsce.liquidate(weth, user, debtToCover);
+        dsce.liquidate(user, debtToCover);
 
         uint256 liquidatorEndingDebt;
         (liquidatorEndingDebt,) = dsce.getAccountInformation(liquidator);

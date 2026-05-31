@@ -19,6 +19,8 @@ contract DSCEngine is ReentrancyGuard {
     error DSCEngine__HealthFactorIsOk();
     error DSCEngine__HealthFactorIsNotImproved();
     error DSCEngine__DebtMustBeZeroOrAboveMinimum(uint256 userDebt, uint256 minimumDebt);
+    error DSCEngine__DebtToCoverExceedsUserDebt(uint256 debtToCover, uint256 userDebt);
+    error DSCEngine__InsufficientCollateralToRedeem(uint256 valueRemaining);
 
     using OracleLib for AggregatorV3Interface;
 
@@ -129,25 +131,25 @@ contract DSCEngine is ReentrancyGuard {
         _revertIfDebtIsBelowMinimum(msg.sender);
     }
 
-    function liquidate(address collateralToken, address user, uint256 debtToCover)
-        external
-        moreThanZero(debtToCover)
-        isAllowedToken(collateralToken)
-        nonReentrant
-    {
+    function liquidate(address user, uint256 debtToCover) external moreThanZero(debtToCover) nonReentrant {
         uint256 startingHealthFactor = _healthFactor(user);
         if (startingHealthFactor >= MIN_HEALTH_FACTOR) {
             revert DSCEngine__HealthFactorIsOk();
         }
-        uint256 tokenAmountFromDebtCovered = getTokenAmountFromUsd(collateralToken, debtToCover);
-        uint256 bonusCollateral = (tokenAmountFromDebtCovered * LIQUIDATION_BONUS) / LIQUIDATION_PRECISION;
-        uint256 collateralToRedeem =
-            Math.min(tokenAmountFromDebtCovered + bonusCollateral, s_collateralDeposited[user][collateralToken]);
-        _redeemCollateral(user, msg.sender, collateralToken, collateralToRedeem);
+        _revertIfInvalidLiquidationDebt(user, debtToCover);
+
+        (address[] memory tokensToRedeem, uint256[] memory amountsToRedeem,) = _previewLiquidation(user, debtToCover);
+
         _burnDsc(debtToCover, user, msg.sender);
 
+        for (uint256 index = 0; index < tokensToRedeem.length; index++) {
+            if (amountsToRedeem[index] > 0) {
+                _redeemCollateral(user, msg.sender, tokensToRedeem[index], amountsToRedeem[index]);
+            }
+        }
+
         uint256 endingHealthFactor = _healthFactor(user);
-        if (endingHealthFactor < startingHealthFactor) {
+        if (endingHealthFactor <= startingHealthFactor) {
             revert DSCEngine__HealthFactorIsNotImproved();
         }
 
@@ -180,6 +182,7 @@ contract DSCEngine is ReentrancyGuard {
         }
         i_dsc.burn(amountDscToBurn);
     }
+
     //////////////////////////////
     // Private & Internal View & Pure Functions
     //////////////////////////////
@@ -212,6 +215,76 @@ contract DSCEngine is ReentrancyGuard {
         uint256 userDebt = s_DSCMinted[user];
         if (userDebt > 0 && userDebt < MIN_DSC_MINTED) {
             revert DSCEngine__DebtMustBeZeroOrAboveMinimum(userDebt, MIN_DSC_MINTED);
+        }
+    }
+
+    function _revertIfInvalidLiquidationDebt(address user, uint256 debtToCover) private view {
+        uint256 userDebt = s_DSCMinted[user];
+        if (debtToCover > userDebt) {
+            revert DSCEngine__DebtToCoverExceedsUserDebt(debtToCover, userDebt);
+        }
+
+        uint256 remainingDebt = userDebt - debtToCover;
+        if (remainingDebt > 0 && remainingDebt < MIN_DSC_MINTED) {
+            revert DSCEngine__DebtMustBeZeroOrAboveMinimum(remainingDebt, MIN_DSC_MINTED);
+        }
+    }
+
+    function _getLiquidationCollateralValue(uint256 debtToCover) private pure returns (uint256) {
+        return Math.mulDiv(debtToCover, LIQUIDATION_PRECISION + LIQUIDATION_BONUS, LIQUIDATION_PRECISION);
+    }
+
+    function _getTokenAmountFromUsdRoundUp(address token, uint256 usdAmountInWei) private view returns (uint256) {
+        AggregatorV3Interface priceFeeds = AggregatorV3Interface(s_priceFeeds[token]);
+        (, int256 price,,,) = priceFeeds.staleCheckLatestRoundData();
+        uint256 usdAmountInFeedDecimals =
+            Math.mulDiv(usdAmountInWei, 10 ** s_priceFeedDecimals[token], PRECISION, Math.Rounding.Ceil);
+        return Math.mulDiv(usdAmountInFeedDecimals, 10 ** s_tokenDecimals[token], uint256(price), Math.Rounding.Ceil);
+    }
+
+    function _previewLiquidation(address user, uint256 debtToCover)
+        private
+        view
+        returns (address[] memory tokensToRedeem, uint256[] memory amountsToRedeem, uint256 totalValueRedeemed)
+    {
+        _revertIfInvalidLiquidationDebt(user, debtToCover);
+
+        uint256 remainingValueToRedeem = _getLiquidationCollateralValue(debtToCover);
+        tokensToRedeem = new address[](s_collateralTokens.length);
+        amountsToRedeem = new uint256[](s_collateralTokens.length);
+
+        for (uint256 index = 0; index < s_collateralTokens.length; index++) {
+            address token = s_collateralTokens[index];
+            tokensToRedeem[index] = token;
+
+            if (remainingValueToRedeem == 0) {
+                continue;
+            }
+
+            uint256 userCollateralBalance = s_collateralDeposited[user][token];
+            if (userCollateralBalance == 0) {
+                continue;
+            }
+
+            uint256 userCollateralValue = _getUsdValue(token, userCollateralBalance);
+            uint256 amountToRedeem = userCollateralBalance;
+            if (userCollateralValue > remainingValueToRedeem) {
+                amountToRedeem = _getTokenAmountFromUsdRoundUp(token, remainingValueToRedeem);
+            }
+
+            uint256 actualValueRedeemed = _getUsdValue(token, amountToRedeem);
+            amountsToRedeem[index] = amountToRedeem;
+            totalValueRedeemed += actualValueRedeemed;
+
+            if (actualValueRedeemed >= remainingValueToRedeem) {
+                remainingValueToRedeem = 0;
+            } else {
+                remainingValueToRedeem -= actualValueRedeemed;
+            }
+        }
+
+        if (remainingValueToRedeem > 0) {
+            revert DSCEngine__InsufficientCollateralToRedeem(remainingValueToRedeem);
         }
     }
 
@@ -270,7 +343,9 @@ contract DSCEngine is ReentrancyGuard {
         public
         view
         returns (address[] memory collateralTokens, uint256[] memory collateralAmount, uint256 totalValueRedeemed)
-    {}
+    {
+        return _previewLiquidation(user, debtToCover);
+    }
 
     function getCollateralBalanceOfUser(address user, address token) external view returns (uint256) {
         return s_collateralDeposited[user][token];

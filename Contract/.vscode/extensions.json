@@ -1,8 +1,0 @@
-{
-  "recommendations": [
-    "juanblanco.solidity"
-  ],
-  "unwantedRecommendations": [
-    "nomicfoundation.hardhat-solidity"
-  ]
-}

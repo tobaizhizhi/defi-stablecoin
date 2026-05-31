@@ -1,4 +1,0 @@
-interface:
-  display_name: "Explain While Coding"
-  short_description: "Teach coding and design decisions while implementing"
-  default_prompt: "Use $explain-while-coding to implement code and teach why each coding and design choice is made."
